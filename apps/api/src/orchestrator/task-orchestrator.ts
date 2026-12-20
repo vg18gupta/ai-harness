@@ -5,81 +5,59 @@ import { resolve } from "node:path";
 
 import { TaskService } from "../modules/tasks/task.service";
 import { TaskLogService } from "../modules/task-logs/task-log.service";
+import { TaskPhaseService } from "../modules/task-phases/task-phase.service";
 import { TaskEventBroker } from "../modules/task-logs/task-event-broker";
 
 import type { Task } from "../modules/tasks/task.types";
 import type { TaskLog } from "../modules/task-logs/task-log.types";
+import type {
+  PhaseType,
+  TaskPhase,
+  UpdateTaskPhaseInput,
+} from "../modules/task-phases/task-phase.types";
 
-import {
-  PiProcessManager,
-  PiRunTimeoutError,
-} from "../runtime/pi-process-manager";
+import { PiProcessManager } from "../runtime/pi-process-manager";
+import { PhaseEngine } from "./phase-engine";
 
 interface ActiveExecution {
-  processId: string;
   cancelRequested: boolean;
-  settling: boolean;
   completion: Promise<void>;
-  cancellation?: Promise<void>;
-  unsubscribe: () => void;
 }
 
 interface TaskOrchestratorOptions {
   runTimeoutMs?: number;
 }
 
-const ABORT_TIMEOUT_MS = 10000;
-const CANCELLATION_GRACE_MS = 10000;
+type ReviewDecision =
+  | { decision: "approve" }
+  | { decision: "revise"; feedback: string };
 
-const isRecord = (
-  value: unknown,
-): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null;
-
-const getAgentError = (
-  event: Record<string, unknown>,
-): string | null => {
-  const messages = Array.isArray(event.messages)
-    ? event.messages
-    : [];
-
-  const assistantMessages = messages.filter(
-    (message): message is Record<string, unknown> =>
-      isRecord(message) && message.role === "assistant",
-  );
-
-  const finalMessage = assistantMessages.at(-1);
-
-  if (finalMessage?.stopReason !== "error") {
-    return null;
-  }
-
-  return typeof finalMessage.errorMessage === "string"
-    ? finalMessage.errorMessage
-    : "Pi agent execution failed";
-};
+const PHASES: PhaseType[] = [
+  "brainstorm",
+  "planning",
+  "implementation",
+];
 
 export class TaskOrchestrator {
   private executions = new Map<string, ActiveExecution>();
   private readonly runTimeoutMs: number;
+  private readonly phaseEngine: PhaseEngine;
 
   constructor(
     private readonly piProcessManager: PiProcessManager,
     private readonly eventBroker: TaskEventBroker,
     options: TaskOrchestratorOptions = {},
   ) {
-    this.runTimeoutMs =
-      options.runTimeoutMs ?? 30 * 60 * 1000;
+    this.runTimeoutMs = options.runTimeoutMs ?? 30 * 60 * 1000;
 
-    if (
-      !Number.isFinite(this.runTimeoutMs) ||
-      this.runTimeoutMs <= 0
-    ) {
+    if (!Number.isFinite(this.runTimeoutMs) || this.runTimeoutMs <= 0) {
       throw new Error("Task execution timeout must be positive");
     }
+
+    this.phaseEngine = new PhaseEngine(piProcessManager);
   }
 
-  private getTask(id: string): Promise<Task | null> {
+  private async getTask(id: string): Promise<Task | null> {
     const program = Effect.gen(function* () {
       const tasks = yield* TaskService;
       return yield* tasks.findById(id);
@@ -90,33 +68,75 @@ export class TaskOrchestrator {
     );
   }
 
-  private updateTask(
+  private async updateTask(
     id: string,
-    input: { status: Task["status"] },
-  ): Promise<Task | null> {
+    status: Task["status"],
+  ): Promise<Task> {
     const program = Effect.gen(function* () {
       const tasks = yield* TaskService;
-      return yield* tasks.update(id, input);
+      return yield* tasks.update(id, { status });
+    });
+
+    const task = await Effect.runPromise(
+      Effect.provide(program, TaskService.layer),
+    );
+
+    if (!task) throw new Error("Task not found");
+
+    return task;
+  }
+
+  private async getPhases(taskId: string): Promise<TaskPhase[]> {
+    const program = Effect.gen(function* () {
+      const phases = yield* TaskPhaseService;
+      return yield* phases.findByTaskId(taskId);
     });
 
     return Effect.runPromise(
-      Effect.provide(program, TaskService.layer),
+      Effect.provide(program, TaskPhaseService.layer),
     );
+  }
+
+  private async getPhase(
+    taskId: string,
+    phaseType: PhaseType,
+  ): Promise<TaskPhase | null> {
+    const program = Effect.gen(function* () {
+      const phases = yield* TaskPhaseService;
+      return yield* phases.findByTaskAndType(taskId, phaseType);
+    });
+
+    return Effect.runPromise(
+      Effect.provide(program, TaskPhaseService.layer),
+    );
+  }
+
+  private async updatePhase(
+    phaseId: string,
+    input: UpdateTaskPhaseInput,
+  ): Promise<TaskPhase> {
+    const program = Effect.gen(function* () {
+      const phases = yield* TaskPhaseService;
+      return yield* phases.update(phaseId, input);
+    });
+
+    const phase = await Effect.runPromise(
+      Effect.provide(program, TaskPhaseService.layer),
+    );
+
+    if (!phase) throw new Error("Task phase not found");
+
+    return phase;
   }
 
   private appendLog(
     taskId: string,
     eventType: string,
     payload: Record<string, unknown>,
-  ): TaskLog | null {
+  ): void {
     const program = Effect.gen(function* () {
       const logs = yield* TaskLogService;
-
-      return yield* logs.append({
-        taskId,
-        eventType,
-        payload,
-      });
+      return yield* logs.append({ taskId, eventType, payload });
     });
 
     try {
@@ -124,17 +144,9 @@ export class TaskOrchestrator {
         Effect.provide(program, TaskLogService.layer),
       );
 
-      // Broadcast only after the log has been persisted.
       this.eventBroker.publish(log);
-
-      return log;
     } catch (error) {
-      console.error(
-        `Failed to persist task log for ${taskId}:`,
-        error,
-      );
-
-      return null;
+      console.error(`Failed to persist task log for ${taskId}:`, error);
     }
   }
 
@@ -143,9 +155,7 @@ export class TaskOrchestrator {
     const stats = statSync(absolutePath);
 
     if (!stats.isDirectory()) {
-      throw new Error(
-        `Workspace path is not a directory: ${absolutePath}`,
-      );
+      throw new Error(`Workspace path is not a directory: ${absolutePath}`);
     }
 
     return absolutePath;
@@ -158,289 +168,291 @@ export class TaskOrchestrator {
 
     const task = await this.getTask(taskId);
 
-    if (!task) {
-      throw new Error("Task not found");
-    }
+    if (!task) throw new Error("Task not found");
 
     if (task.status !== "pending") {
-      throw new Error(
-        `Task cannot be executed from status: ${task.status}`,
-      );
+      throw new Error(`Task cannot be executed from status: ${task.status}`);
     }
 
-    const workspacePath = this.validateWorkspace(
-      task.workspacePath,
-    );
+    const workspacePath = this.validateWorkspace(task.workspacePath);
 
-    const processId = `task-${taskId}`;
+    const phasesProgram = Effect.gen(function* () {
+      const phases = yield* TaskPhaseService;
 
-    this.piProcessManager.start(processId, {
-      cwd: workspacePath,
+      return yield* phases.createMany(
+        PHASES.map((phaseType, index) => ({
+          taskId,
+          phaseType,
+          sequence: index + 1,
+          input: { workspacePath },
+        })),
+      );
     });
 
-    const unsubscribe = this.piProcessManager.subscribe(
-      processId,
-      (message) => {
-        const eventType =
-          typeof message.type === "string"
-            ? message.type
-            : "unknown";
-
-        this.appendLog(taskId, eventType, message);
-      },
+    await Effect.runPromise(
+      Effect.provide(phasesProgram, TaskPhaseService.layer),
     );
 
+    const runningTask = await this.updateTask(taskId, "running");
+
     const execution: ActiveExecution = {
-      processId,
       cancelRequested: false,
-      settling: false,
       completion: Promise.resolve(),
-      unsubscribe,
     };
 
     this.executions.set(taskId, execution);
 
-    let runningTask: Task | null;
-
-    try {
-      runningTask = await this.updateTask(taskId, {
-        status: "running",
-      });
-
-      if (!runningTask) {
-        throw new Error("Task not found");
-      }
-    } catch (error) {
-      this.executions.delete(taskId);
-      unsubscribe();
-
-      await this.piProcessManager.stop(processId);
-      this.piProcessManager.dispose(processId);
-
-      throw error;
-    }
-
     this.appendLog(taskId, "task_execution_started", {
       workspacePath,
-      processId,
-      runTimeoutMs: this.runTimeoutMs,
+      workflow: PHASES,
     });
 
-    execution.completion = this.executeTask(task, execution);
+    this.launchPhase(task, "brainstorm", execution);
 
     return runningTask;
   }
 
-  private async executeTask(
+  private launchPhase(
     task: Task,
+    phaseType: PhaseType,
     execution: ActiveExecution,
+    previousOutput?: string | null,
+    feedback?: string | null,
+  ): void {
+    execution.completion = this.executePhase(
+      task,
+      phaseType,
+      execution,
+      previousOutput,
+      feedback,
+    );
+  }
+
+  private async executePhase(
+    task: Task,
+    phaseType: PhaseType,
+    execution: ActiveExecution,
+    previousOutput?: string | null,
+    feedback?: string | null,
   ): Promise<void> {
+    const phase = await this.getPhase(task.id, phaseType);
+
+    if (!phase) throw new Error(`Missing ${phaseType} phase`);
+
+    if (execution.cancelRequested) return;
+
+    const startedAt = new Date().toISOString();
+
+    await this.updatePhase(phase.id, {
+      status: "running",
+      startedAt,
+      completedAt: null,
+      feedback: feedback ?? phase.feedback,
+    });
+
+    this.appendLog(task.id, "task_phase_started", {
+      phaseType,
+      revision: phase.revision,
+    });
+
     try {
-      const prompt = [
-        `Task: ${task.title}`,
-        "",
-        task.description,
-        "",
-        "Instructions:",
-        "- Inspect the existing repository before making changes.",
-        "- Implement the requested task in the current workspace.",
-        "- Follow existing project conventions.",
-        "- Verify your changes where practical.",
-        "- Report a concise summary of the work completed.",
-      ].join("\n");
+      const output = await this.phaseEngine.run({
+        task,
+        phaseType,
+        revision: phase.revision,
+        previousOutput,
+        feedback,
+        runTimeoutMs: this.runTimeoutMs,
+        onMessage: (message) => {
+          const eventType =
+            typeof message.type === "string" ? message.type : "unknown";
 
-      const result = await this.piProcessManager.promptAndWait(
-        execution.processId,
-        prompt,
-        {
-          runTimeoutMs: this.runTimeoutMs,
+          this.appendLog(task.id, eventType, {
+            phaseType,
+            revision: phase.revision,
+            message,
+          });
         },
-      );
-
-      if (!result.settledEvent) {
-        throw new Error(
-          "Pi handled the prompt without starting an agent run",
-        );
-      }
-
-      const agentError = getAgentError(result.settledEvent);
-
-      if (agentError) {
-        throw new Error(agentError);
-      }
-
-      execution.settling = true;
-
-      const wasCancelled =
-        execution.cancelRequested ||
-        result.settledEvent.aborted === true;
-
-      const finalStatus = wasCancelled
-        ? "cancelled"
-        : "completed";
-
-      const updatedTask = await this.updateTask(task.id, {
-        status: finalStatus,
       });
 
-      if (!updatedTask) {
-        throw new Error("Task not found while updating final status");
+      if (execution.cancelRequested) return;
+
+      const requiresApproval =
+        phaseType === "brainstorm" || phaseType === "planning";
+
+      await this.updatePhase(phase.id, {
+        status: requiresApproval ? "awaiting_approval" : "completed",
+        outputText: output,
+        completedAt: requiresApproval ? null : new Date().toISOString(),
+      });
+
+      if (requiresApproval) {
+        await this.updateTask(task.id, "awaiting_approval");
+
+        this.appendLog(task.id, "task_phase_awaiting_approval", {
+          phaseType,
+          revision: phase.revision,
+          output,
+        });
+
+        this.executions.delete(task.id);
+        return;
       }
 
-      this.appendLog(
-        task.id,
-        wasCancelled
-          ? "task_execution_cancelled"
-          : "task_execution_completed",
-        {
-          status: finalStatus,
-        },
-      );
+      await this.updateTask(task.id, "completed");
+
+      this.appendLog(task.id, "task_execution_completed", {
+        phaseType,
+        revision: phase.revision,
+        output,
+      });
+
+      this.executions.delete(task.id);
     } catch (error) {
-      execution.settling = true;
-
-      const errorMessage =
-        error instanceof Error
-          ? error.message
-          : String(error);
-
       if (execution.cancelRequested) {
+        await this.updateTask(task.id, "cancelled").catch(() => undefined);
+
         this.appendLog(task.id, "task_execution_cancelled", {
+          phaseType,
           reason: "user_requested",
-          error: errorMessage,
-          status: "cancelled",
-        });
-
-        await this.updateTask(task.id, {
-          status: "cancelled",
-        });
-      } else if (error instanceof PiRunTimeoutError) {
-        this.appendLog(task.id, "task_execution_timed_out", {
-          timeoutMs: error.timeoutMs,
-          error: errorMessage,
-          status: "failed",
-        });
-
-        await this.updateTask(task.id, {
-          status: "failed",
         });
       } else {
-        console.error(
-          `Task execution failed: ${task.id}`,
-          error,
-        );
+        const message =
+          error instanceof Error ? error.message : String(error);
 
-        this.appendLog(task.id, "task_execution_failed", {
-          error: errorMessage,
+        await this.updatePhase(phase.id, {
           status: "failed",
-        });
+          completedAt: new Date().toISOString(),
+        }).catch(() => undefined);
 
-        await this.updateTask(task.id, {
-          status: "failed",
+        await this.updateTask(task.id, "failed").catch(() => undefined);
+
+        this.appendLog(task.id, "task_phase_failed", {
+          phaseType,
+          revision: phase.revision,
+          error: message,
         });
       }
-    } finally {
-      try {
-        await this.piProcessManager.stop(execution.processId);
-      } catch (error) {
-        console.error(
-          `Failed to stop Pi process for ${task.id}:`,
-          error,
-        );
-      }
 
-      execution.unsubscribe();
       this.executions.delete(task.id);
-
-      try {
-        this.piProcessManager.dispose(execution.processId);
-      } catch (error) {
-        console.error(
-          `Failed to dispose Pi process for ${task.id}:`,
-          error,
-        );
-      }
     }
   }
 
-  private requestCancellation(
+  async reviewPhase(
     taskId: string,
-    execution: ActiveExecution,
-    reason: string,
-  ): Promise<void> {
-    if (execution.cancellation) {
-      return execution.cancellation;
+    phaseType: PhaseType,
+    review: ReviewDecision,
+  ): Promise<Task> {
+    if (phaseType === "implementation") {
+      throw new Error("Implementation phase does not require approval");
     }
 
-    execution.cancelRequested = true;
+    const task = await this.getTask(taskId);
 
-    this.appendLog(taskId, "task_cancellation_requested", {
-      reason,
+    if (!task) throw new Error("Task not found");
+
+    if (task.status !== "awaiting_approval") {
+      throw new Error("Task is not awaiting approval");
+    }
+
+    if (this.executions.has(taskId)) {
+      throw new Error("Task already has an active execution");
+    }
+
+    const phase = await this.getPhase(taskId, phaseType);
+
+    if (!phase || phase.status !== "awaiting_approval") {
+      throw new Error("Phase is not awaiting approval");
+    }
+
+    if (review.decision === "revise" && !review.feedback.trim()) {
+      throw new Error("Revision feedback is required");
+    }
+
+    const execution: ActiveExecution = {
+      cancelRequested: false,
+      completion: Promise.resolve(),
+    };
+
+    this.executions.set(taskId, execution);
+
+    if (review.decision === "revise") {
+      const previousOutput = phase.outputText;
+
+      this.appendLog(taskId, "task_phase_revision_requested", {
+        phaseType,
+        previousRevision: phase.revision,
+        feedback: review.feedback,
+        previousOutput,
+      });
+
+      await this.updatePhase(phase.id, {
+        status: "pending",
+        revision: phase.revision + 1,
+        feedback: review.feedback,
+      });
+
+      await this.updateTask(taskId, "running");
+
+      this.launchPhase(
+        task,
+        phaseType,
+        execution,
+        previousOutput,
+        review.feedback,
+      );
+
+      return (await this.getTask(taskId))!;
+    }
+
+    await this.updatePhase(phase.id, {
+      status: "completed",
+      completedAt: new Date().toISOString(),
     });
 
-    execution.cancellation = (async () => {
-      try {
-        await this.piProcessManager.sendAndWait(
-          execution.processId,
-          { type: "abort" },
-          ABORT_TIMEOUT_MS,
-        );
-      } catch (error) {
-        console.warn(
-          `Pi abort request failed for ${taskId}; stopping process:`,
-          error,
-        );
+    this.appendLog(taskId, "task_phase_approved", {
+      phaseType,
+      revision: phase.revision,
+    });
 
-        await this.piProcessManager.stop(
-          execution.processId,
-        );
-      }
+    const nextPhase = phaseType === "brainstorm"
+      ? "planning"
+      : "implementation";
 
-      const completedWithinGracePeriod = await Promise.race([
-        execution.completion.then(() => true),
-        Bun.sleep(CANCELLATION_GRACE_MS).then(() => false),
-      ]);
+    await this.updateTask(taskId, "running");
 
-      if (!completedWithinGracePeriod) {
-        this.appendLog(
-          taskId,
-          "task_cancellation_force_stopped",
-          {
-            gracePeriodMs: CANCELLATION_GRACE_MS,
-          },
-        );
+    this.launchPhase(task, nextPhase, execution);
 
-        await this.piProcessManager.stop(execution.processId);
-      }
-
-      await execution.completion;
-    })();
-
-    return execution.cancellation;
+    return (await this.getTask(taskId))!;
   }
 
   async cancelTask(taskId: string): Promise<Task> {
     const task = await this.getTask(taskId);
 
-    if (!task) {
-      throw new Error("Task not found");
-    }
+    if (!task) throw new Error("Task not found");
 
-    if (task.status === "pending") {
-      const cancelledTask = await this.updateTask(taskId, {
-        status: "cancelled",
-      });
+    if (task.status === "pending" || task.status === "awaiting_approval") {
+      const phases = await this.getPhases(taskId);
 
-      if (!cancelledTask) {
-        throw new Error("Task not found");
+      for (const phase of phases) {
+        if (
+          phase.status === "pending" ||
+          phase.status === "awaiting_approval"
+        ) {
+          await this.updatePhase(phase.id, {
+            status: "skipped",
+            completedAt: new Date().toISOString(),
+          });
+        }
       }
 
+      const cancelled = await this.updateTask(taskId, "cancelled");
+
       this.appendLog(taskId, "task_execution_cancelled", {
-        reason: "cancelled_before_execution",
-        status: "cancelled",
+        reason: "cancelled_without_active_phase",
       });
 
-      return cancelledTask;
+      return cancelled;
     }
 
     if (task.status !== "running") {
@@ -453,29 +465,18 @@ export class TaskOrchestrator {
       throw new Error("Task execution is not available");
     }
 
-    if (execution.settling) {
-      await execution.completion;
+    execution.cancelRequested = true;
 
-      const latestTask = await this.getTask(taskId);
+    this.appendLog(taskId, "task_cancellation_requested", {
+      reason: "user_requested",
+    });
 
-      if (!latestTask) {
-        throw new Error("Task not found");
-      }
-
-      return latestTask;
-    }
-
-    await this.requestCancellation(
-      taskId,
-      execution,
-      "user_requested",
-    );
+    await this.phaseEngine.cancel(taskId);
+    await execution.completion;
 
     const updatedTask = await this.getTask(taskId);
 
-    if (!updatedTask) {
-      throw new Error("Task not found after cancellation");
-    }
+    if (!updatedTask) throw new Error("Task not found after cancellation");
 
     return updatedTask;
   }
@@ -489,16 +490,9 @@ export class TaskOrchestrator {
 
     await Promise.all(
       activeTasks.map(async ([taskId, execution]) => {
-        if (execution.settling) {
-          await execution.completion;
-          return;
-        }
-
-        await this.requestCancellation(
-          taskId,
-          execution,
-          "backend_shutdown",
-        );
+        execution.cancelRequested = true;
+        await this.phaseEngine.cancel(taskId);
+        await execution.completion;
       }),
     );
 

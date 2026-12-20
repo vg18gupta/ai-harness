@@ -12,6 +12,8 @@ import type { TaskLog } from "./modules/task-logs/task-log.types";
 
 import { PiProcessManager } from "./runtime/pi-process-manager";
 import { TaskOrchestrator } from "./orchestrator/task-orchestrator";
+import { TaskPhaseService } from "./modules/task-phases/task-phase.service";
+import type { PhaseType } from "./modules/task-phases/task-phase.types";
 
 const taskServiceLayer = TaskService.layer;
 
@@ -355,6 +357,193 @@ const server = Bun.serve({
         );
       }
     }
+
+
+    // GET /tasks/:id/phases
+    const taskPhasesMatch = url.pathname.match(
+      /^\/tasks\/([^/]+)\/phases$/,
+    );
+
+    if (taskPhasesMatch && request.method === "GET") {
+      const taskId = decodeURIComponent(taskPhasesMatch[1]);
+
+      const program = Effect.gen(function* () {
+        const tasks = yield* TaskService;
+        const phases = yield* TaskPhaseService;
+
+        const task = yield* tasks.findById(taskId);
+
+        if (!task) return null;
+
+        return yield* phases.findByTaskId(taskId);
+      });
+
+      try {
+        const phases = await Effect.runPromise(
+          Effect.provide(
+            Effect.provide(program, TaskService.layer),
+            TaskPhaseService.layer,
+          ),
+        );
+
+        if (phases === null) {
+          return Response.json(
+            { error: "Task not found" },
+            { status: 404 },
+          );
+        }
+
+        return Response.json({
+          taskId,
+          phases,
+        });
+      } catch (error) {
+        console.error("Failed to fetch task phases:", error);
+
+        return Response.json(
+          { error: "Failed to fetch task phases" },
+          { status: 500 },
+        );
+      }
+    }
+
+    // POST /tasks/:id/phases/:phase/review
+    const phaseReviewMatch = url.pathname.match(
+      /^\/tasks\/([^/]+)\/phases\/([^/]+)\/review$/,
+    );
+
+    if (phaseReviewMatch && request.method === "POST") {
+      const taskId = decodeURIComponent(phaseReviewMatch[1]);
+      const phaseType = decodeURIComponent(phaseReviewMatch[2]);
+
+      const validPhases: PhaseType[] = [
+        "brainstorm",
+        "planning",
+      ];
+
+      if (!validPhases.includes(phaseType as PhaseType)) {
+        return Response.json(
+          { error: "Invalid review phase" },
+          { status: 400 },
+        );
+      }
+
+      let body: unknown;
+
+      try {
+        body = await request.json();
+      } catch {
+        return Response.json(
+          { error: "Invalid JSON body" },
+          { status: 400 },
+        );
+      }
+
+      if (
+        typeof body !== "object" ||
+        body === null ||
+        Array.isArray(body)
+      ) {
+        return Response.json(
+          { error: "Request body must be an object" },
+          { status: 400 },
+        );
+      }
+
+      const input = body as Record<string, unknown>;
+
+      if (input.decision === "approve") {
+        if (Object.keys(input).some((key) => key !== "decision")) {
+          return Response.json(
+            { error: "Unexpected fields in approval request" },
+            { status: 400 },
+          );
+        }
+      } else if (
+        input.decision === "revise" &&
+        typeof input.feedback === "string" &&
+        input.feedback.trim()
+      ) {
+        if (
+          Object.keys(input).some(
+            (key) => !["decision", "feedback"].includes(key),
+          )
+        ) {
+          return Response.json(
+            { error: "Unexpected fields in revision request" },
+            { status: 400 },
+          );
+        }
+      } else {
+        return Response.json(
+          {
+            error:
+              'Provide decision "approve" or decision "revise" with non-empty feedback',
+          },
+          { status: 400 },
+        );
+      }
+
+      try {
+        const task = await orchestrator.reviewPhase(
+          taskId,
+          phaseType as PhaseType,
+          input.decision === "approve"
+            ? { decision: "approve" }
+            : {
+                decision: "revise",
+                feedback: input.feedback as string,
+              },
+        );
+
+        return Response.json({
+          message:
+            input.decision === "approve"
+              ? "Phase approved"
+              : "Phase revision started",
+          task,
+        }, {
+          status: 202,
+        });
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : "Unknown error";
+
+        if (message === "Task not found") {
+          return Response.json(
+            { error: message },
+            { status: 404 },
+          );
+        }
+
+        if (
+          message.includes("awaiting approval") ||
+          message.includes("active execution") ||
+          message.includes("already") ||
+          message.includes("does not require approval")
+        ) {
+          return Response.json(
+            { error: message },
+            { status: 409 },
+          );
+        }
+
+        if (message.includes("feedback")) {
+          return Response.json(
+            { error: message },
+            { status: 400 },
+          );
+        }
+
+        console.error("Failed to review task phase:", error);
+
+        return Response.json(
+          { error: "Failed to review task phase" },
+          { status: 500 },
+        );
+      }
+    }
+
 
     // POST /tasks/:id/run
     const runMatch = url.pathname.match(

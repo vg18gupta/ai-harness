@@ -1,673 +1,708 @@
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import './App.css'
+import { useCallback, useEffect, useRef, useState } from "react";
+import "./App.css";
 
-type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+const API = "/api";
+
+type TaskStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "awaiting_approval";
+
+type PhaseType = "brainstorm" | "planning" | "implementation";
 
 interface Task {
-  id: string
-  title: string
-  description: string
-  workspacePath: string
-  status: TaskStatus
-  createdAt: string
-  updatedAt: string
+  id: string;
+  title: string;
+  description: string;
+  workspacePath: string;
+  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface TaskPhase {
+  id: string;
+  taskId: string;
+  phaseType: PhaseType;
+  status: TaskStatus;
+  sequence: number;
+  input: Record<string, unknown>;
+  outputText: string | null;
+  feedback: string | null;
+  revision: number;
+  startedAt: string | null;
+  completedAt: string | null;
 }
 
 interface TaskLog {
-  id: number
-  taskId: string
-  eventType: string
-  payload: Record<string, unknown>
-  createdAt: string
+  id: number;
+  taskId: string;
+  eventType: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
 }
 
-interface CreateTaskInput {
-  title: string
-  description: string
-  workspacePath: string
-}
-
-const API_BASE = '/api'
-
-async function apiRequest<T>(
+async function request<T>(
   path: string,
   options?: RequestInit,
 ): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await fetch(`${API}${path}`, {
     ...options,
     headers: {
-      'Content-Type': 'application/json',
+      "Content-Type": "application/json",
       ...options?.headers,
     },
-  })
-
-  const data: unknown = await response.json().catch(() => null)
+  });
 
   if (!response.ok) {
-    const message =
-      typeof data === 'object' &&
-      data !== null &&
-      'error' in data &&
-      typeof data.error === 'string'
-        ? data.error
-        : `Request failed (${response.status})`
-
-    throw new Error(message)
+    const body = await response.text();
+    throw new Error(body || `Request failed: ${response.status}`);
   }
 
-  return data as T
+  return response.json() as Promise<T>;
 }
 
-function formatDate(value: string) {
-  return new Date(value).toLocaleString()
+function normalizeLogs(result: unknown): TaskLog[] {
+  if (Array.isArray(result)) return result as TaskLog[];
+
+  if (
+    result &&
+    typeof result === "object" &&
+    "logs" in result &&
+    Array.isArray(result.logs)
+  ) {
+    return result.logs as TaskLog[];
+  }
+
+  return [];
 }
 
-function formatRelativeDate(value: string) {
-  const date = new Date(value)
-  const diff = Date.now() - date.getTime()
+const phaseLabels: Record<PhaseType, string> = {
+  brainstorm: "Brainstorm",
+  planning: "Planning",
+  implementation: "Implementation",
+};
 
-  if (diff < 60_000) return 'Just now'
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`
-
-  return date.toLocaleDateString()
-}
-
-function getInitials(title: string) {
-  return title
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? '')
-    .join('')
-}
-
-function StatusBadge({ status }: { status: TaskStatus }) {
+function Status({ status }: { status: string }) {
   return (
-    <span className={`status-badge status-${status}`}>
-      <span className="status-dot" />
-      {status}
+    <span className={`status status-${status}`}>
+      {status.replaceAll("_", " ")}
     </span>
-  )
+  );
 }
 
 function App() {
-  const [tasks, setTasks] = useState<Task[]>([])
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
-  const [logs, setLogs] = useState<TaskLog[]>([])
-  const [filter, setFilter] = useState<'all' | TaskStatus>('all')
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [phases, setPhases] = useState<TaskPhase[]>([]);
+  const [logs, setLogs] = useState<TaskLog[]>([]);
+  const [selectedPhase, setSelectedPhase] = useState<TaskPhase | null>(null);
 
-  const [loadingTasks, setLoadingTasks] = useState(true)
-  const [loadingLogs, setLoadingLogs] = useState(false)
-  const [creating, setCreating] = useState(false)
-  const [actionLoading, setActionLoading] = useState(false)
-  const [showCreateForm, setShowCreateForm] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [showCreate, setShowCreate] = useState(false);
 
-  const [form, setForm] = useState<CreateTaskInput>({
-    title: '',
-    description: '',
-    workspacePath: '',
-  })
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [workspacePath, setWorkspacePath] = useState("");
+  const [feedback, setFeedback] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
-  const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null
+  const lastLogId = useRef(0);
+
+  const selectedTask =
+    tasks.find((task) => task.id === selectedTaskId) ?? null;
 
   const loadTasks = useCallback(async () => {
     try {
-      const result = await apiRequest<Task[]>('/tasks')
-      setTasks(result)
-
-      setSelectedTaskId((current) => {
-        if (current && result.some((task) => task.id === current)) {
-          return current
-        }
-
-        return result[0]?.id ?? null
-      })
-
-      setError(null)
+      const result = await request<Task[]>("/tasks");
+      setTasks(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load tasks')
+      setError(
+        err instanceof Error ? err.message : "Unable to load tasks",
+      );
     } finally {
-      setLoadingTasks(false)
+      setLoading(false);
     }
-  }, [])
+  }, []);
 
+  const loadDetails = useCallback(async (taskId: string) => {
+    try {
+      const [phaseResult, logResult] = await Promise.all([
+        request<{ phases: TaskPhase[] }>(`/tasks/${taskId}/phases`),
+        request<unknown>(`/tasks/${taskId}/logs?limit=1000`),
+      ]);
+
+      const normalizedLogs = normalizeLogs(logResult);
+
+      setPhases(phaseResult.phases);
+      setLogs(normalizedLogs);
+
+      lastLogId.current = normalizedLogs.reduce(
+        (max, log) => Math.max(max, log.id),
+        0,
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Unable to load task details",
+      );
+    }
+  }, []);
+
+  // Initial task load and periodic status refresh.
   useEffect(() => {
-    void loadTasks()
-  }, [loadTasks])
+    void loadTasks();
 
-  // Refresh task statuses periodically as a fallback to live log events.
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      void loadTasks()
-    }, 10_000)
+    const timer = window.setInterval(() => {
+      void loadTasks();
+    }, 10000);
 
-    return () => window.clearInterval(interval)
-  }, [loadTasks])
+    return () => window.clearInterval(timer);
+  }, [loadTasks]);
 
-  // Load historical logs, then subscribe to new events for the selected task.
+  // Load details only when the selected task ID changes.
   useEffect(() => {
     if (!selectedTaskId) {
-      setLogs([])
-      return
+      setPhases([]);
+      setLogs([]);
+      setSelectedPhase(null);
+      lastLogId.current = 0;
+      return;
     }
 
-    let disposed = false
-    let eventSource: EventSource | null = null
+    setPhases([]);
+    setLogs([]);
+    setSelectedPhase(null);
+    lastLogId.current = 0;
 
-    setLogs([])
-    setLoadingLogs(true)
+    void loadDetails(selectedTaskId);
+  }, [selectedTaskId, loadDetails]);
 
-    const connect = async () => {
-      try {
-        const result = await apiRequest<{
-          taskId: string
-          count: number
-          logs: TaskLog[]
-        }>(`/tasks/${encodeURIComponent(selectedTaskId)}/logs?limit=1000`)
+  // One SSE connection per selected task.
+  useEffect(() => {
+    if (!selectedTaskId) return;
 
-        if (disposed) return
+    const taskId = selectedTaskId;
 
-        setLogs(result.logs)
+    const source = new EventSource(
+      `${API}/tasks/${taskId}/events?after=${lastLogId.current}`,
+    );
 
-        const lastId = result.logs.at(-1)?.id ?? 0
+    source.addEventListener("task_event", (event) => {
+  try {
+    const log = JSON.parse(
+      (event as MessageEvent).data,
+    ) as TaskLog;
 
-        eventSource = new EventSource(
-          `${API_BASE}/tasks/${encodeURIComponent(selectedTaskId)}/events?after=${lastId}`,
-        )
+    if (typeof log.id !== "number") return;
+    if (log.id <= lastLogId.current) return;
 
-        eventSource.addEventListener('task_event', (event) => {
-          try {
-            const log = JSON.parse(
-              (event as MessageEvent<string>).data,
-            ) as TaskLog
+    lastLogId.current = log.id;
 
-            if (disposed) return
-
-            setLogs((current) => {
-              if (current.some((item) => item.id === log.id)) {
-                return current
-              }
-
-              return [...current, log]
-            })
-
-            // The log stream carries execution events. Fetch the task to
-            // keep its status in sync with the authoritative API response.
-            void apiRequest<Task>(
-              `/tasks/${encodeURIComponent(selectedTaskId)}`,
-            ).then((updatedTask) => {
-              if (!disposed) {
-                setTasks((current) =>
-                  current.map((task) =>
-                    task.id === updatedTask.id ? updatedTask : task,
-                  ),
-                )
-              }
-            }).catch(() => {
-              // The periodic refresh will retry if this request fails.
-            })
-          } catch {
-            setError('Received an invalid task event')
-          }
-        })
-
-        eventSource.onerror = () => {
-          // EventSource automatically reconnects.
-        }
-      } catch (err) {
-        if (!disposed) {
-          setError(err instanceof Error ? err.message : 'Failed to load logs')
-        }
-      } finally {
-        if (!disposed) {
-          setLoadingLogs(false)
-        }
+    setLogs((current) => {
+      if (current.some((item) => item.id === log.id)) {
+        return current;
       }
-    }
 
-    void connect()
+      return [...current, log];
+    });
+
+    const stateChangeEvents = new Set([
+      "task_phase_started",
+      "task_phase_awaiting_approval",
+      "task_phase_approved",
+      "task_phase_revision_requested",
+      "task_phase_failed",
+      "task_execution_completed",
+      "task_execution_cancelled",
+    ]);
+
+    if (stateChangeEvents.has(log.eventType)) {
+      void loadDetails(taskId);
+      void loadTasks();
+    }
+  } catch (err) {
+    console.error("Unable to process task event:", err);
+  }
+});
+
+    source.onerror = () => {
+      // EventSource reconnects automatically.
+    };
 
     return () => {
-      disposed = true
-      eventSource?.close()
+      source.close();
+    };
+  }, [selectedTaskId]);
+
+  async function createTask(event: React.FormEvent) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError("");
+
+    try {
+      const task = await request<Task>("/tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          title,
+          description,
+          workspacePath,
+        }),
+      });
+
+      setShowCreate(false);
+      setTitle("");
+      setDescription("");
+      setWorkspacePath("");
+
+      await loadTasks();
+      setSelectedTaskId(task.id);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Unable to create task",
+      );
+    } finally {
+      setSubmitting(false);
     }
-  }, [selectedTaskId])
+  }
 
-  const filteredTasks = useMemo(() => {
-    if (filter === 'all') return tasks
-    return tasks.filter((task) => task.status === filter)
-  }, [filter, tasks])
+  async function perform(
+    path: string,
+    method: string,
+    body?: unknown,
+  ) {
+    setError("");
 
-  const stats = useMemo(() => ({
+    try {
+      await request(path, {
+        method,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+
+      await loadTasks();
+
+      if (selectedTaskId) {
+        await loadDetails(selectedTaskId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Action failed");
+    }
+  }
+
+  async function runTask() {
+    if (!selectedTaskId) return;
+    await perform(`/tasks/${selectedTaskId}/run`, "POST");
+  }
+
+  async function cancelTask() {
+    if (!selectedTaskId) return;
+    await perform(`/tasks/${selectedTaskId}/cancel`, "POST");
+  }
+
+  async function reviewPhase(decision: "approve" | "revise") {
+    if (!selectedTaskId || !selectedPhase) return;
+
+    if (decision === "revise" && !feedback.trim()) return;
+
+    const body =
+      decision === "approve"
+        ? { decision }
+        : { decision, feedback };
+
+    await perform(
+      `/tasks/${selectedTaskId}/phases/${selectedPhase.phaseType}/review`,
+      "POST",
+      body,
+    );
+
+    setFeedback("");
+    setSelectedPhase(null);
+  }
+
+  const counts = {
     total: tasks.length,
-    running: tasks.filter((task) => task.status === 'running').length,
-    completed: tasks.filter((task) => task.status === 'completed').length,
-    failed: tasks.filter((task) => task.status === 'failed').length,
-  }), [tasks])
-
-  const handleCreateTask = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-
-    setCreating(true)
-    setError(null)
-
-    try {
-      const task = await apiRequest<Task>('/tasks', {
-        method: 'POST',
-        body: JSON.stringify(form),
-      })
-
-      setTasks((current) => [task, ...current])
-      setSelectedTaskId(task.id)
-      setForm({ title: '', description: '', workspacePath: '' })
-      setShowCreateForm(false)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create task')
-    } finally {
-      setCreating(false)
-    }
-  }
-
-  const handleRunTask = async () => {
-    if (!selectedTask) return
-
-    setActionLoading(true)
-    setError(null)
-
-    try {
-      const result = await apiRequest<{ message: string; task: Task }>(
-        `/tasks/${encodeURIComponent(selectedTask.id)}/run`,
-        { method: 'POST' },
-      )
-
-      setTasks((current) =>
-        current.map((task) =>
-          task.id === result.task.id ? result.task : task,
-        ),
-      )
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to run task')
-    } finally {
-      setActionLoading(false)
-      void loadTasks()
-    }
-  }
-
-  const handleCancelTask = async () => {
-    if (!selectedTask) return
-
-    setActionLoading(true)
-    setError(null)
-
-    try {
-      const result = await apiRequest<{ message: string; task: Task }>(
-        `/tasks/${encodeURIComponent(selectedTask.id)}/cancel`,
-        { method: 'POST' },
-      )
-
-      setTasks((current) =>
-        current.map((task) =>
-          task.id === result.task.id ? result.task : task,
-        ),
-      )
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to cancel task')
-    } finally {
-      setActionLoading(false)
-      void loadTasks()
-    }
-  }
-
-  const canRun =
-    selectedTask?.status === 'pending'
-
-  const canCancel =
-    selectedTask?.status === 'running'
+    running: tasks.filter((task) => task.status === "running").length,
+    completed: tasks.filter((task) => task.status === "completed").length,
+    failed: tasks.filter((task) => task.status === "failed").length,
+  };
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">A</div>
+          <div className="brand-icon">A</div>
           <div>
-            <strong>ai-harness</strong>
+            <strong>AI Harness</strong>
             <span>Agent workspace</span>
           </div>
         </div>
 
-        <div className="sidebar-section">
-          <span className="sidebar-label">WORKSPACE</span>
-          <button className="nav-item active" type="button">
-            <span className="nav-icon">▦</span>
-            Tasks
-            <span className="nav-count">{tasks.length}</span>
-          </button>
-        </div>
+        <div className="sidebar-label">WORKSPACE</div>
+        <button className="nav-item active">▦ &nbsp; Tasks</button>
 
-        <div className="sidebar-footer">
-          <span className="connection-indicator" />
-          <span>API connection</span>
-          <span className="connection-status">Local</span>
+        <div className="sidebar-bottom">
+          <div className="connection">
+            <span className="online-dot" />
+            API connected
+          </div>
+          <span className="muted">localhost:3789</span>
         </div>
       </aside>
 
-      <main className="main-content">
+      <main className="main">
         <header className="topbar">
           <div>
-            <div className="breadcrumb">Workspace / Tasks</div>
-            <h1>Task dashboard</h1>
+            <div className="eyebrow">DEVELOPER WORKSPACE</div>
+            <h1>Tasks</h1>
           </div>
 
           <button
             className="primary-button"
-            type="button"
-            onClick={() => setShowCreateForm(true)}
+            onClick={() => setShowCreate(true)}
           >
-            <span>＋</span> New task
+            + New task
           </button>
         </header>
 
         {error && (
-          <div className="error-banner" role="alert">
-            <span>{error}</span>
-            <button type="button" onClick={() => setError(null)} aria-label="Dismiss error">
-              ×
-            </button>
+          <div className="error-banner">
+            {error}
+            <button onClick={() => setError("")}>Dismiss</button>
           </div>
         )}
 
         <section className="stats-grid">
-          <div className="stat-card">
-            <span className="stat-label">Total tasks</span>
-            <strong>{stats.total}</strong>
-            <span className="stat-caption">Across all workspaces</span>
-          </div>
-          <div className="stat-card">
-            <span className="stat-label">Running</span>
-            <strong className="stat-running">{stats.running}</strong>
-            <span className="stat-caption">Currently executing</span>
-          </div>
-          <div className="stat-card">
-            <span className="stat-label">Completed</span>
-            <strong className="stat-completed">{stats.completed}</strong>
-            <span className="stat-caption">Successfully finished</span>
-          </div>
-          <div className="stat-card">
-            <span className="stat-label">Failed</span>
-            <strong className="stat-failed">{stats.failed}</strong>
-            <span className="stat-caption">Needs attention</span>
-          </div>
+          <Stat label="Total tasks" value={counts.total} />
+          <Stat label="Running" value={counts.running} />
+          <Stat label="Completed" value={counts.completed} />
+          <Stat label="Failed" value={counts.failed} />
         </section>
 
-        <section className="dashboard-grid">
-          <div className="panel task-panel">
-            <div className="panel-header">
+        <div className="workspace">
+          <section className="task-panel">
+            <div className="panel-heading">
               <div>
-                <h2>Tasks</h2>
-                <p>Manage your agent executions</p>
+                <h2>All tasks</h2>
+                <span>{tasks.length} tasks in workspace</span>
               </div>
-              <span className="muted-count">{filteredTasks.length} shown</span>
+
+              <button
+                className="icon-button"
+                onClick={() => void loadTasks()}
+              >
+                ↻
+              </button>
             </div>
 
-            <div className="filter-bar">
-              {(['all', 'pending', 'running', 'completed', 'failed', 'cancelled'] as const).map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  className={`filter-button ${filter === value ? 'selected' : ''}`}
-                  onClick={() => setFilter(value)}
-                >
-                  {value === 'all' ? 'All' : value[0].toUpperCase() + value.slice(1)}
-                </button>
-              ))}
-            </div>
-
-            <div className="task-list">
-              {loadingTasks ? (
-                <div className="empty-state">Loading tasks...</div>
-              ) : filteredTasks.length === 0 ? (
-                <div className="empty-state">
-                  <div className="empty-icon">◇</div>
-                  <strong>No tasks found</strong>
-                  <span>Create a task to start using your agent harness.</span>
+            {loading ? (
+              <div className="empty">Loading tasks...</div>
+            ) : tasks.length === 0 ? (
+              <div className="empty">
+                No tasks yet. Create your first task.
+              </div>
+            ) : (
+              <div className="task-list">
+                {tasks.map((task) => (
                   <button
-                    className="text-button"
-                    type="button"
-                    onClick={() => setShowCreateForm(true)}
-                  >
-                    Create your first task
-                  </button>
-                </div>
-              ) : (
-                filteredTasks.map((task) => (
-                  <button
-                    className={`task-item ${selectedTaskId === task.id ? 'task-selected' : ''}`}
                     key={task.id}
-                    type="button"
+                    className={`task-item ${
+                      selectedTaskId === task.id ? "selected" : ""
+                    }`}
                     onClick={() => setSelectedTaskId(task.id)}
                   >
-                    <div className="task-avatar">{getInitials(task.title)}</div>
-                    <div className="task-main">
+                    <div className="task-item-top">
                       <strong>{task.title}</strong>
-                      <span className="task-path" title={task.workspacePath}>
-                        {task.workspacePath}
-                      </span>
-                      <span className="task-date">{formatRelativeDate(task.createdAt)}</span>
+                      <Status status={task.status} />
                     </div>
-                    <StatusBadge status={task.status} />
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
 
-          <div className="panel detail-panel">
-            {selectedTask ? (
+                    <p>{task.description}</p>
+
+                    <span className="task-date">
+                      {new Date(task.createdAt).toLocaleString()}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="detail-panel">
+            {!selectedTask ? (
+              <div className="empty detail-empty">
+                <div className="empty-icon">◫</div>
+                <h2>Select a task</h2>
+                <p>
+                  Choose a task to inspect its phases and execution logs.
+                </p>
+              </div>
+            ) : (
               <>
-                <div className="panel-header detail-heading">
+                <div className="detail-header">
                   <div>
-                    <span className="sidebar-label">TASK DETAILS</span>
+                    <div className="eyebrow">TASK DETAILS</div>
                     <h2>{selectedTask.title}</h2>
+                    <p>{selectedTask.description}</p>
                   </div>
-                  <StatusBadge status={selectedTask.status} />
+
+                  <Status status={selectedTask.status} />
                 </div>
 
-                <p className="task-description">
-                  {selectedTask.description || 'No description provided.'}
-                </p>
-
-                <div className="detail-meta">
-                  <div>
-                    <span>Workspace</span>
-                    <strong title={selectedTask.workspacePath}>
-                      {selectedTask.workspacePath}
-                    </strong>
-                  </div>
-                  <div>
-                    <span>Created</span>
-                    <strong>{formatDate(selectedTask.createdAt)}</strong>
-                  </div>
-                  <div>
-                    <span>Task ID</span>
-                    <strong className="mono">{selectedTask.id}</strong>
-                  </div>
+                <div className="workspace-path">
+                  <span>WORKSPACE</span>
+                  <code>
+                    {selectedTask.workspacePath || "Not configured"}
+                  </code>
                 </div>
 
                 <div className="action-row">
-                  {canRun && (
-                    <button
-                      className="primary-button"
-                      type="button"
-                      disabled={actionLoading}
-                      onClick={() => void handleRunTask()}
-                    >
-                      {actionLoading ? 'Starting...' : '▶ Run task'}
+                  {selectedTask.status === "pending" && (
+                    <button className="primary-button" onClick={runTask}>
+                      ▶ Run task
                     </button>
                   )}
 
-                  {canCancel && (
-                    <button
-                      className="danger-button"
-                      type="button"
-                      disabled={actionLoading}
-                      onClick={() => void handleCancelTask()}
-                    >
-                      {actionLoading ? 'Cancelling...' : '■ Cancel task'}
+                  {selectedTask.status === "running" && (
+                    <button className="danger-button" onClick={cancelTask}>
+                      ■ Cancel task
                     </button>
                   )}
 
-                  {!canRun && !canCancel && (
-                    <span className="terminal-hint">
-                      {selectedTask.status === 'completed'
-                        ? 'Execution completed'
-                        : selectedTask.status === 'failed'
-                          ? 'Execution failed'
-                          : selectedTask.status === 'cancelled'
-                            ? 'Execution cancelled'
-                            : 'Task actions unavailable'}
-                    </span>
-                  )}
+                  <button
+                    className="secondary-button"
+                    onClick={() => void loadDetails(selectedTask.id)}
+                  >
+                    ↻ Refresh
+                  </button>
                 </div>
 
-                <div className="logs-section">
-                  <div className="logs-heading">
-                    <div>
-                      <h3>Execution logs</h3>
-                      <p>Persistent task events and live updates</p>
-                    </div>
-                    <span className="live-indicator">
-                      <span /> LIVE
-                    </span>
-                  </div>
+                <div className="section-heading">
+                  <h3>Execution pipeline</h3>
+                  <span>3 phases</span>
+                </div>
 
-                  <div className="log-list">
-                    {loadingLogs ? (
-                      <div className="empty-state">Loading execution logs...</div>
-                    ) : logs.length === 0 ? (
-                      <div className="empty-state compact">
-                        <span>No execution logs yet.</span>
-                        <span>Run this task to see activity here.</span>
+                <div className="phase-list">
+                  {(
+                    [
+                      "brainstorm",
+                      "planning",
+                      "implementation",
+                    ] as PhaseType[]
+                  ).map((type, index) => {
+                    const phase = phases.find(
+                      (item) => item.phaseType === type,
+                    );
+
+                    return (
+                      <button
+                        key={type}
+                        className={`phase-card ${
+                          selectedPhase?.phaseType === type
+                            ? "phase-selected"
+                            : ""
+                        }`}
+                        onClick={() => {
+                          if (phase) setSelectedPhase(phase);
+                        }}
+                      >
+                        <div className="phase-number">{index + 1}</div>
+
+                        <div className="phase-info">
+                          <strong>{phaseLabels[type]}</strong>
+                          <span>
+                            {phase
+                              ? `Revision ${phase.revision}`
+                              : "Not started"}
+                          </span>
+                        </div>
+
+                        <Status status={phase?.status ?? "pending"} />
+
+                        {phase?.outputText && (
+                          <span className="view-output">
+                            View output →
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedPhase && (
+                  <div className="phase-output">
+                    <div className="output-heading">
+                      <div>
+                        <h3>
+                          {phaseLabels[selectedPhase.phaseType]} output
+                        </h3>
+                        <Status status={selectedPhase.status} />
                       </div>
-                    ) : (
-                      logs.map((log) => (
-                        <article className="log-entry" key={log.id}>
-                          <div className="log-marker" />
-                          <div className="log-content">
-                            <div className="log-title-row">
-                              <strong>{log.eventType.replaceAll('_', ' ')}</strong>
-                              <time>{new Date(log.createdAt).toLocaleTimeString()}</time>
-                            </div>
-                            <pre>{JSON.stringify(log.payload, null, 2)}</pre>
-                            <span className="log-id">EVENT #{log.id}</span>
-                          </div>
-                        </article>
-                      ))
+
+                      <button
+                        className="icon-button"
+                        onClick={() => setSelectedPhase(null)}
+                      >
+                        ×
+                      </button>
+                    </div>
+
+                    <pre>
+                      {selectedPhase.outputText ||
+                        "No output available yet."}
+                    </pre>
+
+                    {selectedPhase.status === "awaiting_approval" && (
+                      <div className="review-box">
+                        <h4>Review this phase</h4>
+
+                        <textarea
+                          value={feedback}
+                          onChange={(event) =>
+                            setFeedback(event.target.value)
+                          }
+                          placeholder="Describe what should change..."
+                        />
+
+                        <div className="review-actions">
+                          <button
+                            className="secondary-button"
+                            disabled={!feedback.trim()}
+                            onClick={() => void reviewPhase("revise")}
+                          >
+                            Request revision
+                          </button>
+
+                          <button
+                            className="primary-button"
+                            onClick={() => void reviewPhase("approve")}
+                          >
+                            Approve phase
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
+                )}
+
+                <div className="section-heading logs-heading">
+                  <h3>Execution logs</h3>
+                  <span>{logs.length} events · Live</span>
+                </div>
+
+                <div className="logs">
+                  {logs.length === 0 ? (
+                    <div className="empty">
+                      No execution events yet.
+                    </div>
+                  ) : (
+                    logs.map((log) => (
+                      <div className="log-item" key={log.id}>
+                        <span className="log-time">
+                          {new Date(log.createdAt).toLocaleTimeString()}
+                        </span>
+
+                        <span className="log-event">
+                          {log.eventType}
+                        </span>
+
+                        <span className="log-payload">
+                          {JSON.stringify(log.payload)}
+                        </span>
+                      </div>
+                    ))
+                  )}
                 </div>
               </>
-            ) : (
-              <div className="empty-state detail-empty">
-                <div className="empty-icon">◇</div>
-                <strong>Select a task</strong>
-                <span>Choose a task from the list to inspect its details and logs.</span>
-              </div>
             )}
-          </div>
-        </section>
+          </section>
+        </div>
       </main>
 
-      {showCreateForm && (
+      {showCreate && (
         <div
           className="modal-backdrop"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) {
-              setShowCreateForm(false)
-            }
-          }}
+          onClick={() => setShowCreate(false)}
         >
-          <section
-            className="create-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="create-task-title"
+          <form
+            className="modal"
+            onSubmit={createTask}
+            onClick={(event) => event.stopPropagation()}
           >
-            <div className="modal-header">
-              <div>
-                <span className="sidebar-label">NEW EXECUTION</span>
-                <h2 id="create-task-title">Create task</h2>
-              </div>
+            <div className="modal-heading">
+              <h2>Create a task</h2>
+
               <button
-                className="close-button"
                 type="button"
-                onClick={() => setShowCreateForm(false)}
-                aria-label="Close"
+                className="icon-button"
+                onClick={() => setShowCreate(false)}
               >
                 ×
               </button>
             </div>
 
-            <form onSubmit={(event) => void handleCreateTask(event)}>
-              <label>
-                Task title
-                <input
-                  required
-                  autoFocus
-                  value={form.title}
-                  onChange={(event) =>
-                    setForm((current) => ({ ...current, title: event.target.value }))
-                  }
-                  placeholder="e.g. Add authentication"
-                />
-              </label>
+            <label>Task title</label>
+            <input
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              required
+              placeholder="Build a calculator"
+            />
 
-              <label>
-                Description
-                <textarea
-                  rows={4}
-                  value={form.description}
-                  onChange={(event) =>
-                    setForm((current) => ({ ...current, description: event.target.value }))
-                  }
-                  placeholder="Describe what the agent should do..."
-                />
-              </label>
+            <label>Description</label>
+            <textarea
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              required
+              placeholder="Describe what the agent should build..."
+            />
 
-              <label>
-                Workspace path
-                <input
-                  required
-                  value={form.workspacePath}
-                  onChange={(event) =>
-                    setForm((current) => ({ ...current, workspacePath: event.target.value }))
-                  }
-                  placeholder="/Users/you/Documents/work/project"
-                />
-                <span className="field-hint">
-                  Absolute path to the project directory the agent can work in.
-                </span>
-              </label>
+            <label>Workspace path</label>
+            <input
+              value={workspacePath}
+              onChange={(event) => setWorkspacePath(event.target.value)}
+              required
+              placeholder="/Users/.../my-project"
+            />
 
-              <div className="modal-actions">
-                <button
-                  className="secondary-button"
-                  type="button"
-                  onClick={() => setShowCreateForm(false)}
-                >
-                  Cancel
-                </button>
-                <button className="primary-button" type="submit" disabled={creating}>
-                  {creating ? 'Creating...' : 'Create task'}
-                </button>
-              </div>
-            </form>
-          </section>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setShowCreate(false)}
+              >
+                Cancel
+              </button>
+
+              <button
+                className="primary-button"
+                disabled={submitting}
+              >
+                {submitting ? "Creating..." : "Create task"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
-  )
+  );
 }
 
-export default App
+function Stat({
+  label,
+  value,
+}: {
+  label: string;
+  value: number;
+}) {
+  return (
+    <div className="stat-card">
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+export default App;

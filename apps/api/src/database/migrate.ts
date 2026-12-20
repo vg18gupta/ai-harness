@@ -9,6 +9,8 @@ const migrationFiles = [
   "001_create_tasks.sql",
   "002_add_workspace_path.sql",
   "003_create_task_logs.sql",
+  "004_create_task_phases.sql",
+  "005_allow_awaiting_approval.sql",
 ];
 
 database.exec(`

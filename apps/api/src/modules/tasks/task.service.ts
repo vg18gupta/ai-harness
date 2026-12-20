@@ -132,12 +132,10 @@ export class TaskService extends Context.Service<
             return null;
           }
 
-          const allowedTransitions: Record<
-            TaskStatus,
-            TaskStatus[]
-          > = {
+          const allowedTransitions: Record<TaskStatus, TaskStatus[]> = {
             pending: ["running", "cancelled"],
-            running: ["completed", "failed", "cancelled"],
+            running: ["awaiting_approval", "completed", "failed", "cancelled"],
+            awaiting_approval: ["running", "cancelled"],
             completed: [],
             failed: [],
             cancelled: [],
