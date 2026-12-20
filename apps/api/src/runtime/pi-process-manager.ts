@@ -7,114 +7,285 @@ import {
   waitForPiExit,
   stopPiProcess,
   type PiProcess,
+  type StartPiProcessOptions,
 } from "./pi-process.ts";
 
 type PiMessage = Record<string, unknown>;
-
 type MessageListener = (message: PiMessage) => void;
 
+interface PendingRequest {
+  resolve: (message: PiMessage) => void;
+  reject: (error: Error) => void;
+  timeout: ReturnType<typeof setTimeout>;
+}
+
+interface PromptRunResult {
+  response: PiMessage;
+  settledEvent: PiMessage | null;
+}
+
+export class PiRunTimeoutError extends Error {
+  readonly name = "PiRunTimeoutError";
+
+  constructor(readonly timeoutMs: number) {
+    super(`Pi agent execution timed out after ${timeoutMs}ms`);
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
 export class PiProcessManager {
-  // Stores active Pi processes using their unique IDs.
   private processes = new Map<string, PiProcess>();
-
-  // Stores all messages received from each Pi process.
+  private exitPromises = new Map<string, Promise<number>>();
+  private stopPromises = new Map<string, Promise<void>>();
   private messages = new Map<string, PiMessage[]>();
-
-  // Stores diagnostic errors received from each Pi process.
   private errors = new Map<string, string[]>();
-
-  // Stores subscribers listening for new messages from each process.
   private listeners = new Map<string, Set<MessageListener>>();
 
-  /**
-   * Starts a Pi RPC process and registers it.
-   * Automatically starts reading stdout and stderr immediately.
-   */
-  start(id: string): PiProcess {
-    if (this.processes.has(id)) {
-      throw new Error(`Pi process already exists: ${id}`);
+  private pendingRequests = new Map<
+    string,
+    Map<string, PendingRequest>
+  >();
+
+  start(id: string, options: StartPiProcessOptions): PiProcess {
+    if (this.exitPromises.has(id)) {
+      throw new Error(`Pi process ID is already in use: ${id}`);
     }
 
-    const pi = startPiProcess();
+    const pi = startPiProcess(options);
 
     this.processes.set(id, pi);
     this.messages.set(id, []);
     this.errors.set(id, []);
     this.listeners.set(id, new Set());
+    this.pendingRequests.set(id, new Map());
 
-    // Start consuming stdout immediately so the output pipe doesn't fill up.
     void readPiOutput(pi, (message) => {
       this.publishMessage(id, message);
     }).catch((error: unknown) => {
       this.recordError(id, String(error));
     });
 
-    // Start consuming stderr concurrently.
     void readPiErrors(pi, (error) => {
       this.recordError(id, error);
     }).catch((error: unknown) => {
       this.recordError(id, String(error));
     });
 
+    const exitPromise = waitForPiExit(pi).then((exitCode) => {
+      this.processes.delete(id);
+
+      this.rejectPendingRequests(
+        id,
+        new Error(`Pi process exited with code ${exitCode}`),
+      );
+
+      this.publishMessage(id, {
+        type: "process_exit",
+        exitCode,
+      });
+
+      return exitCode;
+    });
+
+    this.exitPromises.set(id, exitPromise);
+
     return pi;
   }
 
-  /**
-   * Returns a registered Pi process.
-   */
   get(id: string): PiProcess | undefined {
     return this.processes.get(id);
   }
 
-  /**
-   * Sends a JSON command to a Pi process.
-   */
-  send(id: string, command: PiMessage): void {
+  sendAndWait(
+    id: string,
+    command: PiMessage,
+    timeoutMs = 10000,
+  ): Promise<PiMessage> {
     const pi = this.get(id);
 
     if (!pi) {
-      throw new Error(`Pi process not found: ${id}`);
+      return Promise.reject(
+        new Error(`Pi process not found: ${id}`),
+      );
     }
 
-    sendPiCommand(pi, command);
+    const requestId =
+      typeof command.id === "string"
+        ? command.id
+        : crypto.randomUUID();
+
+    const requests = this.pendingRequests.get(id);
+
+    if (!requests) {
+      return Promise.reject(
+        new Error(`Request registry not found: ${id}`),
+      );
+    }
+
+    if (requests.has(requestId)) {
+      return Promise.reject(
+        new Error(`Duplicate Pi request ID: ${requestId}`),
+      );
+    }
+
+    return new Promise<PiMessage>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        requests.delete(requestId);
+
+        reject(
+          new Error(
+            `Pi command timed out after ${timeoutMs}ms: ${requestId}`,
+          ),
+        );
+      }, timeoutMs);
+
+      requests.set(requestId, { resolve, reject, timeout });
+
+      try {
+        sendPiCommand(pi, {
+          ...command,
+          id: requestId,
+        });
+      } catch (error) {
+        clearTimeout(timeout);
+        requests.delete(requestId);
+
+        reject(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      }
+    });
   }
 
-  /**
-   * Publishes a new message:
-   * 1. Stores it in memory.
-   * 2. Notifies all registered listeners.
-   */
+  async promptAndWait(
+    id: string,
+    message: string,
+    options: {
+      commandTimeoutMs?: number;
+      runTimeoutMs?: number;
+    } = {},
+  ): Promise<PromptRunResult> {
+    const {
+      commandTimeoutMs = 10000,
+      runTimeoutMs = 30 * 60 * 1000,
+    } = options;
+
+    let resolveRunEnd!: (message: PiMessage) => void;
+
+    const runEndPromise = new Promise<PiMessage>((resolve) => {
+      resolveRunEnd = resolve;
+    });
+
+    const unsubscribe = this.subscribe(id, (event) => {
+      if (
+        event.type === "agent_end" ||
+        event.type === "process_exit"
+      ) {
+        resolveRunEnd(event);
+      }
+    });
+
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const response = await this.sendAndWait(
+        id,
+        { type: "prompt", message },
+        commandTimeoutMs,
+      );
+
+      const data = isRecord(response.data) ? response.data : {};
+
+      if (data.disposition === "handled") {
+        return { response, settledEvent: null };
+      }
+
+      const terminalEvent = await Promise.race([
+        runEndPromise,
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => {
+            reject(new PiRunTimeoutError(runTimeoutMs));
+          }, runTimeoutMs);
+        }),
+      ]);
+
+      if (terminalEvent.type === "process_exit") {
+        throw new Error(
+          `Pi process exited before agent settled (code ${terminalEvent.exitCode})`,
+        );
+      }
+
+      return {
+        response,
+        settledEvent: terminalEvent,
+      };
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      unsubscribe();
+    }
+  }
+
   private publishMessage(id: string, message: PiMessage): void {
-    const messages = this.messages.get(id);
+    this.messages.get(id)?.push(message);
 
-    if (!messages) return;
+    if (
+      message.type === "response" &&
+      typeof message.id === "string"
+    ) {
+      const requests = this.pendingRequests.get(id);
+      const pending = requests?.get(message.id);
 
-    messages.push(message);
+      if (pending && requests) {
+        clearTimeout(pending.timeout);
+        requests.delete(message.id);
 
-    const listeners = this.listeners.get(id);
+        if (message.success === false) {
+          pending.reject(
+            new Error(
+              typeof message.error === "string"
+                ? message.error
+                : "Pi command failed",
+            ),
+          );
+        } else {
+          pending.resolve(message);
+        }
+      }
+    }
 
-    if (!listeners) return;
-
-    for (const listener of listeners) {
+    for (const listener of this.listeners.get(id) ?? []) {
       try {
         listener(message);
       } catch (error) {
-        this.recordError(id, String(error));
+        console.error(`Pi message listener failed for ${id}:`, error);
       }
     }
   }
 
-  /**
-   * Stores diagnostic errors for a Pi process.
-   */
-  private recordError(id: string, error: string): void {
-    this.errors.get(id)?.push(error);
+  private rejectPendingRequests(id: string, error: Error): void {
+    const requests = this.pendingRequests.get(id);
+
+    if (!requests) return;
+
+    for (const pending of requests.values()) {
+      clearTimeout(pending.timeout);
+      pending.reject(error);
+    }
+
+    requests.clear();
   }
 
-  /**
-   * Subscribes to incoming messages.
-   * Returns an unsubscribe function.
-   */
+  private recordError(id: string, error: string): void {
+    this.errors.get(id)?.push(error);
+
+    this.publishMessage(id, {
+      type: "process_stderr",
+      output: error,
+    });
+  }
+
   subscribe(id: string, listener: MessageListener): () => void {
     const listeners = this.listeners.get(id);
 
@@ -129,66 +300,83 @@ export class PiProcessManager {
     };
   }
 
-  /**
-   * Returns all messages received so far.
-   */
   getMessages(id: string): PiMessage[] {
     return [...(this.messages.get(id) ?? [])];
   }
 
-  /**
-   * Returns all diagnostic errors received so far.
-   */
   getErrors(id: string): string[] {
     return [...(this.errors.get(id) ?? [])];
   }
 
-  /**
-   * Waits for a Pi process to exit and returns its exit code.
-   */
   async waitForExit(id: string): Promise<number> {
-    const pi = this.get(id);
+    const exitPromise = this.exitPromises.get(id);
 
-    if (!pi) {
+    if (!exitPromise) {
       throw new Error(`Pi process not found: ${id}`);
     }
 
-    const exitCode = await waitForPiExit(pi);
-
-    this.processes.delete(id);
-
-    return exitCode;
+    return await exitPromise;
   }
 
-  /**
-   * Stops a specific Pi process.
-   */
-  stop(id: string): void {
-    const pi = this.get(id);
+  async stop(id: string): Promise<void> {
+    const existingStop = this.stopPromises.get(id);
 
-    if (!pi) {
-      throw new Error(`Pi process not found: ${id}`);
+    if (existingStop) {
+      return existingStop;
     }
 
-    stopPiProcess(pi);
+    const exitPromise = this.exitPromises.get(id);
 
-    this.processes.delete(id);
-  }
+    if (!exitPromise) return;
 
-  /**
-   * Stops all active Pi processes.
-   * Useful when shutting down the backend.
-   */
-  stopAll(): void {
-    for (const [id, pi] of this.processes) {
-      stopPiProcess(pi);
-      this.processes.delete(id);
+    const stopPromise = (async () => {
+      const pi = this.get(id);
+
+      if (pi) {
+        await stopPiProcess(pi);
+      }
+
+      await exitPromise;
+    })();
+
+    this.stopPromises.set(id, stopPromise);
+
+    try {
+      await stopPromise;
+    } finally {
+      this.stopPromises.delete(id);
     }
   }
 
   /**
-   * Returns IDs of all currently registered processes.
+   * Call after the orchestrator has stopped the process and
+   * removed its listeners.
    */
+  dispose(id: string): void {
+    if (this.processes.has(id)) {
+      throw new Error(`Cannot dispose a running Pi process: ${id}`);
+    }
+
+    this.rejectPendingRequests(
+      id,
+      new Error(`Pi process disposed: ${id}`),
+    );
+
+    this.processes.delete(id);
+    this.exitPromises.delete(id);
+    this.messages.delete(id);
+    this.errors.delete(id);
+    this.listeners.delete(id);
+    this.pendingRequests.delete(id);
+    this.stopPromises.delete(id);
+  }
+
+  async stopAll(): Promise<void> {
+    await Promise.all(
+      this.getActiveProcessIds().map((id) => this.stop(id)),
+    );
+  }
+
   getActiveProcessIds(): string[] {
     return [...this.processes.keys()];
   }

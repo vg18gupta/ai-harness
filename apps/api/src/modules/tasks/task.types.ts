@@ -9,6 +9,7 @@ export interface Task {
   id: string;
   title: string;
   description: string;
+  workspacePath: string;
   status: TaskStatus;
   createdAt: string;
   updatedAt: string;
@@ -17,6 +18,7 @@ export interface Task {
 export interface CreateTaskInput {
   title: string;
   description: string;
+  workspacePath: string;
 }
 
 export type UpdateTaskInput = Partial<

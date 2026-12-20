@@ -1,0 +1,2 @@
+ALTER TABLE tasks
+ADD COLUMN workspace_path TEXT NOT NULL DEFAULT '';

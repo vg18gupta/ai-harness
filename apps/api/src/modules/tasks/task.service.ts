@@ -1,6 +1,7 @@
-
 import { Context, Effect, Layer } from "effect";
+
 import { taskRepository } from "./task.repository";
+
 import type {
   CreateTaskInput,
   Task,
@@ -62,11 +63,20 @@ export class TaskService extends Context.Service<
           );
         }
 
+        if (!input.workspacePath.trim()) {
+          return Effect.fail(
+            new InvalidTaskInputError(
+              "Workspace path is required",
+            ),
+          );
+        }
+
         return Effect.try({
           try: () =>
             taskRepository.create({
               title: input.title.trim(),
               description: input.description.trim(),
+              workspacePath: input.workspacePath.trim(),
             }),
           catch: (cause) => new TaskPersistenceError(cause),
         });

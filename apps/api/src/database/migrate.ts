@@ -1,10 +1,15 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+
 import { database } from "./database";
 
 const migrationsDirectory = join(import.meta.dir, "migrations");
 
-const migrationFiles = ["001_create_tasks.sql"];
+const migrationFiles = [
+  "001_create_tasks.sql",
+  "002_add_workspace_path.sql",
+  "003_create_task_logs.sql",
+];
 
 database.exec(`
   CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -20,9 +25,7 @@ const isMigrationApplied = database.query(
 for (const migrationFile of migrationFiles) {
   const applied = isMigrationApplied.get(migrationFile);
 
-  if (applied) {
-    continue;
-  }
+  if (applied) continue;
 
   const sql = readFileSync(
     join(migrationsDirectory, migrationFile),
@@ -32,9 +35,11 @@ for (const migrationFile of migrationFiles) {
   const applyMigration = database.transaction(() => {
     database.exec(sql);
 
-    database.query(
-      "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
-    ).run(migrationFile, new Date().toISOString());
+    database
+      .query(
+        "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+      )
+      .run(migrationFile, new Date().toISOString());
   });
 
   applyMigration();
