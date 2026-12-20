@@ -1,12 +1,17 @@
+
 import { Effect } from "effect";
 
 // Run database migrations before handling API requests.
 import "./database/migrate";
 
 import { TaskService } from "./modules/tasks/task.service";
+import { TaskLogService } from "./modules/task-logs/task-log.service";
+import { TaskEventBroker } from "./modules/task-logs/task-event-broker";
+
+import type { TaskLog } from "./modules/task-logs/task-log.types";
+
 import { PiProcessManager } from "./runtime/pi-process-manager";
 import { TaskOrchestrator } from "./orchestrator/task-orchestrator";
-import { TaskLogService } from "./modules/task-logs/task-log.service";
 
 const taskServiceLayer = TaskService.layer;
 
@@ -19,9 +24,11 @@ if (!Number.isFinite(runTimeoutMs) || runTimeoutMs <= 0) {
 }
 
 const piProcessManager = new PiProcessManager();
+const taskEventBroker = new TaskEventBroker();
 
 const orchestrator = new TaskOrchestrator(
   piProcessManager,
+  taskEventBroker,
   { runTimeoutMs },
 );
 
@@ -38,81 +45,289 @@ const server = Bun.serve({
       });
     }
 
-    // GET /tasks/:id/logs
-const taskLogsMatch = url.pathname.match(
-  /^\/tasks\/([^/]+)\/logs$/,
-);
-
-if (
-  taskLogsMatch &&
-  request.method === "GET"
-) {
-  const taskId = decodeURIComponent(taskLogsMatch[1]);
-
-  const rawLimit = url.searchParams.get("limit");
-  const parsedLimit = rawLimit === null
-    ? 500
-    : Number(rawLimit);
-
-  if (
-    !Number.isInteger(parsedLimit) ||
-    parsedLimit < 1 ||
-    parsedLimit > 1000
-  ) {
-    return Response.json(
-      { error: "limit must be an integer between 1 and 1000" },
-      { status: 400 },
-    );
-  }
-
-  const program = Effect.gen(function* () {
-    const tasks = yield* TaskService;
-    const logs = yield* TaskLogService;
-
-    const task = yield* tasks.findById(taskId);
-
-    if (!task) {
-      return null;
-    }
-
-    return yield* logs.findByTaskId(
-      taskId,
-      parsedLimit,
-    );
-  });
-
-  try {
-    const result = await Effect.runPromise(
-      Effect.provide(
-        Effect.provide(
-          program,
-          TaskService.layer,
-        ),
-        TaskLogService.layer,
-      ),
+    // GET /tasks/:id/events
+    const taskEventsMatch = url.pathname.match(
+      /^\/tasks\/([^/]+)\/events$/,
     );
 
-    if (result === null) {
-      return Response.json(
-        { error: "Task not found" },
-        { status: 404 },
+    if (
+      taskEventsMatch &&
+      request.method === "GET"
+    ) {
+      const taskId = decodeURIComponent(taskEventsMatch[1]);
+
+      const lastEventIdHeader = request.headers.get("Last-Event-ID");
+      const afterQuery = url.searchParams.get("after");
+
+      const afterId = Number(
+        lastEventIdHeader ?? afterQuery ?? "0",
       );
+
+      if (
+        !Number.isSafeInteger(afterId) ||
+        afterId < 0
+      ) {
+        return Response.json(
+          { error: "Invalid event cursor" },
+          { status: 400 },
+        );
+      }
+
+      const taskProgram = Effect.gen(function* () {
+        const tasks = yield* TaskService;
+        return yield* tasks.findById(taskId);
+      });
+
+      try {
+        const task = await Effect.runPromise(
+          Effect.provide(taskProgram, TaskService.layer),
+        );
+
+        if (!task) {
+          return Response.json(
+            { error: "Task not found" },
+            { status: 404 },
+          );
+        }
+      } catch (error) {
+        console.error("Failed to validate task for SSE:", error);
+
+        return Response.json(
+          { error: "Failed to open task event stream" },
+          { status: 500 },
+        );
+      }
+
+      let cancelStream = () => {};
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const encoder = new TextEncoder();
+
+          let lastSentId = afterId;
+          let replaying = true;
+          let closed = false;
+
+          const pendingEvents: TaskLog[] = [];
+
+          const unsubscribe = taskEventBroker.subscribe(
+            taskId,
+            (log) => {
+              if (replaying) {
+                pendingEvents.push(log);
+                return;
+              }
+
+              try {
+                sendLog(log);
+              } catch {
+                cleanup();
+              }
+            },
+          );
+
+          const cleanup = () => {
+            if (closed) return;
+
+            closed = true;
+            clearInterval(heartbeat);
+            unsubscribe();
+            request.signal.removeEventListener("abort", onAbort);
+          };
+
+          const sendLog = (log: TaskLog) => {
+            if (closed || log.id <= lastSentId) return;
+
+            const frame = [
+              `id: ${log.id}`,
+              "event: task_event",
+              `data: ${JSON.stringify(log)}`,
+              "",
+              "",
+            ].join("\n");
+
+            controller.enqueue(encoder.encode(frame));
+            lastSentId = log.id;
+          };
+
+          const onAbort = () => {
+            cleanup();
+
+            try {
+              controller.close();
+            } catch {
+              // The stream may already be closed.
+            }
+          };
+
+          const heartbeat = setInterval(() => {
+            if (closed) return;
+
+            try {
+              controller.enqueue(
+                encoder.encode(": keep-alive\n\n"),
+              );
+            } catch {
+              cleanup();
+            }
+          }, 15000);
+
+          cancelStream = cleanup;
+
+          request.signal.addEventListener("abort", onAbort);
+
+          const replay = async () => {
+            try {
+              let cursor = afterId;
+
+              while (!closed) {
+                const program = Effect.gen(function* () {
+                  const logs = yield* TaskLogService;
+
+                  return yield* logs.findAfter(
+                    taskId,
+                    cursor,
+                    1000,
+                  );
+                });
+
+                const logs = await Effect.runPromise(
+                  Effect.provide(
+                    program,
+                    TaskLogService.layer,
+                  ),
+                );
+
+                if (closed) return;
+
+                for (const log of logs) {
+                  sendLog(log);
+                }
+
+                if (logs.length < 1000) break;
+
+                cursor = logs[logs.length - 1].id;
+              }
+
+              if (closed) return;
+
+              pendingEvents.sort((a, b) => a.id - b.id);
+
+              for (const log of pendingEvents) {
+                sendLog(log);
+              }
+
+              pendingEvents.length = 0;
+              replaying = false;
+            } catch (error) {
+              console.error(
+                `Failed to replay task events for ${taskId}:`,
+                error,
+              );
+
+              cleanup();
+
+              try {
+                controller.error(error);
+              } catch {
+                // The client may already have disconnected.
+              }
+            }
+          };
+
+          void replay();
+        },
+
+        cancel() {
+          cancelStream();
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          "Connection": "keep-alive",
+          "X-Accel-Buffering": "no",
+        },
+      });
     }
 
-    return Response.json({
-      taskId,
-      count: result.length,
-      logs: result,
-    });
-  } catch (error) {
-    console.error("Failed to fetch task logs:", error);
-
-    return Response.json(
-      { error: "Failed to fetch task logs" },
-      { status: 500 },
+    // GET /tasks/:id/logs
+    const taskLogsMatch = url.pathname.match(
+      /^\/tasks\/([^/]+)\/logs$/,
     );
-  }
-}
+
+    if (
+      taskLogsMatch &&
+      request.method === "GET"
+    ) {
+      const taskId = decodeURIComponent(taskLogsMatch[1]);
+
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit = rawLimit === null
+        ? 500
+        : Number(rawLimit);
+
+      if (
+        !Number.isInteger(parsedLimit) ||
+        parsedLimit < 1 ||
+        parsedLimit > 1000
+      ) {
+        return Response.json(
+          { error: "limit must be an integer between 1 and 1000" },
+          { status: 400 },
+        );
+      }
+
+      const program = Effect.gen(function* () {
+        const tasks = yield* TaskService;
+        const logs = yield* TaskLogService;
+
+        const task = yield* tasks.findById(taskId);
+
+        if (!task) {
+          return null;
+        }
+
+        return yield* logs.findByTaskId(
+          taskId,
+          parsedLimit,
+        );
+      });
+
+      try {
+        const result = await Effect.runPromise(
+          Effect.provide(
+            Effect.provide(
+              program,
+              TaskService.layer,
+            ),
+            TaskLogService.layer,
+          ),
+        );
+
+        if (result === null) {
+          return Response.json(
+            { error: "Task not found" },
+            { status: 404 },
+          );
+        }
+
+        return Response.json({
+          taskId,
+          count: result.length,
+          logs: result,
+        });
+      } catch (error) {
+        console.error("Failed to fetch task logs:", error);
+
+        return Response.json(
+          { error: "Failed to fetch task logs" },
+          { status: 500 },
+        );
+      }
+    }
 
     // GET /tasks
     if (
@@ -121,7 +336,6 @@ if (
     ) {
       const program = Effect.gen(function* () {
         const tasks = yield* TaskService;
-
         return yield* tasks.findAll();
       });
 
@@ -264,7 +478,6 @@ if (
 
       const program = Effect.gen(function* () {
         const tasks = yield* TaskService;
-
         return yield* tasks.findById(taskId);
       });
 
@@ -404,10 +617,7 @@ if (
 
       const input = body as Record<string, unknown>;
 
-      const allowedFields = [
-        "title",
-        "description"
-      ];
+      const allowedFields = ["title", "description"];
 
       if (
         Object.keys(input).length === 0 ||
@@ -421,7 +631,7 @@ if (
         );
       }
 
-       if (
+      if (
         ("title" in input &&
           typeof input.title !== "string") ||
         ("description" in input &&
@@ -502,7 +712,6 @@ const shutdown = async (signal: string) => {
 
   try {
     await orchestrator.stopAll();
-
     console.log("All task executions stopped.");
   } catch (error) {
     console.error("Error during task shutdown:", error);

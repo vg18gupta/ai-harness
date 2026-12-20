@@ -5,8 +5,10 @@ import { resolve } from "node:path";
 
 import { TaskService } from "../modules/tasks/task.service";
 import { TaskLogService } from "../modules/task-logs/task-log.service";
+import { TaskEventBroker } from "../modules/task-logs/task-event-broker";
 
 import type { Task } from "../modules/tasks/task.types";
+import type { TaskLog } from "../modules/task-logs/task-log.types";
 
 import {
   PiProcessManager,
@@ -63,6 +65,7 @@ export class TaskOrchestrator {
 
   constructor(
     private readonly piProcessManager: PiProcessManager,
+    private readonly eventBroker: TaskEventBroker,
     options: TaskOrchestratorOptions = {},
   ) {
     this.runTimeoutMs =
@@ -105,7 +108,7 @@ export class TaskOrchestrator {
     taskId: string,
     eventType: string,
     payload: Record<string, unknown>,
-  ): void {
+  ): TaskLog | null {
     const program = Effect.gen(function* () {
       const logs = yield* TaskLogService;
 
@@ -117,14 +120,21 @@ export class TaskOrchestrator {
     });
 
     try {
-      Effect.runSync(
+      const log = Effect.runSync(
         Effect.provide(program, TaskLogService.layer),
       );
+
+      // Broadcast only after the log has been persisted.
+      this.eventBroker.publish(log);
+
+      return log;
     } catch (error) {
       console.error(
         `Failed to persist task log for ${taskId}:`,
         error,
       );
+
+      return null;
     }
   }
 
@@ -180,8 +190,6 @@ export class TaskOrchestrator {
       },
     );
 
-    // Register execution before awaiting the database update.
-    // This prevents cancellation from missing a newly started process.
     const execution: ActiveExecution = {
       processId,
       cancelRequested: false,
@@ -261,8 +269,6 @@ export class TaskOrchestrator {
         throw new Error(agentError);
       }
 
-      // No await between this assignment and the cancellation check.
-      // A cancellation arriving after this point waits for completion.
       execution.settling = true;
 
       const wasCancelled =
@@ -344,7 +350,6 @@ export class TaskOrchestrator {
       }
 
       execution.unsubscribe();
-
       this.executions.delete(task.id);
 
       try {
@@ -391,16 +396,19 @@ export class TaskOrchestrator {
         );
       }
 
-      // Give Pi time to emit agent_end after acknowledging abort.
       const completedWithinGracePeriod = await Promise.race([
         execution.completion.then(() => true),
         Bun.sleep(CANCELLATION_GRACE_MS).then(() => false),
       ]);
 
       if (!completedWithinGracePeriod) {
-        this.appendLog(taskId, "task_cancellation_force_stopped", {
-          gracePeriodMs: CANCELLATION_GRACE_MS,
-        });
+        this.appendLog(
+          taskId,
+          "task_cancellation_force_stopped",
+          {
+            gracePeriodMs: CANCELLATION_GRACE_MS,
+          },
+        );
 
         await this.piProcessManager.stop(execution.processId);
       }
@@ -445,7 +453,6 @@ export class TaskOrchestrator {
       throw new Error("Task execution is not available");
     }
 
-    // If normal completion has already started, do not race it.
     if (execution.settling) {
       await execution.completion;
 

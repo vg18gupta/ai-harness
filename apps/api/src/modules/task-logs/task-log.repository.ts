@@ -67,4 +67,24 @@ export const taskLogRepository = {
 
     return rows.map(toTaskLog);
   },
+
+
+  findAfter(
+    taskId: string,
+    afterId: number,
+    limit = 1000,
+  ): TaskLog[] {
+    const rows = database
+      .query(
+        `SELECT *
+        FROM task_logs
+        WHERE task_id = ? AND id > ?
+        ORDER BY id ASC
+        LIMIT ?`,
+      )
+      .all(taskId, afterId, limit) as TaskLogRow[];
+
+    return rows.map(toTaskLog);
+  },
+
 };

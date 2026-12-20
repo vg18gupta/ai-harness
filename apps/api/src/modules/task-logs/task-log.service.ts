@@ -1,3 +1,4 @@
+
 import { Context, Effect, Layer } from "effect";
 
 import { taskLogRepository } from "./task-log.repository";
@@ -26,6 +27,12 @@ export class TaskLogService extends Context.Service<
       taskId: string,
       limit?: number,
     ) => Effect.Effect<TaskLog[], TaskLogPersistenceError>;
+
+    readonly findAfter: (
+      taskId: string,
+      afterId: number,
+      limit?: number,
+    ) => Effect.Effect<TaskLog[], TaskLogPersistenceError>;
   }
 >()("ai-harness/modules/task-logs/TaskLogService") {
   static readonly layer = Layer.succeed(
@@ -43,6 +50,18 @@ export class TaskLogService extends Context.Service<
           try: () =>
             taskLogRepository.findByTaskId(
               taskId,
+              Math.min(Math.max(Math.floor(limit), 1), 1000),
+            ),
+          catch: (cause) =>
+            new TaskLogPersistenceError(cause),
+        }),
+
+      findAfter: (taskId, afterId, limit = 1000) =>
+        Effect.try({
+          try: () =>
+            taskLogRepository.findAfter(
+              taskId,
+              afterId,
               Math.min(Math.max(Math.floor(limit), 1), 1000),
             ),
           catch: (cause) =>
