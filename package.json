@@ -1,0 +1,12 @@
+{
+  "name": "ai-harness",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:api": "bun --filter @ai-harness/api dev",
+    "dev:web": "bun --filter @ai-harness/web dev"
+  }
+}
