@@ -34,6 +34,7 @@ const orchestrator = new TaskOrchestrator(
 
 const server = Bun.serve({
   port: Number(Bun.env.API_PORT ?? 3789),
+  idleTimeout: 0,
 
   async fetch(request) {
     const url = new URL(request.url);
